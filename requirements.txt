@@ -1,0 +1,4 @@
+# Development and test dependencies for StratumDB (core runtime uses Python 3.11+ stdlib).
+pytest>=8.0
+ruff>=0.6
+mypy>=1.10
