@@ -7,7 +7,7 @@ Crash-safe embedded LSM-tree and MVCC snapshot storage engine in Python 3.11+.
 ```mermaid
 flowchart TD
     Client["Client Writes & Snapshot Reads"] --> Engine["DBEngine & MVCC Tx (Planned)"]
-    Engine -->|Append mutation| WAL["CRC32 Write-Ahead Log (Planned)"]
+    Engine -->|Append mutation| WAL["CRC32 Write-Ahead Log (Implemented)"]
     Engine -->|Insert sorted MVCC key| ActiveMT["Active SkipListMemTable (Implemented)"]
     ActiveMT -->|Freeze on size threshold| ImmMT["Immutable SkipListMemTable (Planned)"]
     ImmMT -->|Flush| L0["L0 SSTables + Bloom Filters (Planned)"]
@@ -19,7 +19,7 @@ flowchart TD
     L1 --> ReadPath
 ```
 
-## Implemented in Milestone 1
+## Implemented Features
 
 - **MVCC Internal Key Ordering (`stratumdb.types`)**:
   - `OpType` (`DELETE = 0`, `PUT = 1`)
@@ -27,6 +27,8 @@ flowchart TD
   - `MemTableEntry` enforcing immutable key/value pairs and empty-value tombstones
 - **Probabilistic SkipList MemTable (`stratumdb.memtable`)**:
   - `SkipListMemTable` supporting `put`, `delete`, `insert`, raw `get_entry`, point `get(..., read_seq=...)`, raw `iter_entries`, and deduplicated tombstone-aware bounded `scan(start_key, end_key, read_seq=...)`
+- **CRC32 Write-Ahead Log (`stratumdb.wal`)**:
+  - `WriteAheadLog` with little-endian binary record framing (`magic | crc32 | seq | op | key_len | val_len | key | val`), atomic multi-entry `write_batch` bracketing, configurable `FsyncMode` (`always`, `batch`, `none`), size-based and manual `rotate()` segment rotation, and `recover()` safely truncating torn or bitflipped tail frames without losing prior committed batches
 
 ## Quickstart
 
