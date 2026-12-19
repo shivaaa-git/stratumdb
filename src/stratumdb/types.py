@@ -15,6 +15,13 @@ def validate_bytes(value: object, field_name: str) -> bytes:
     return value
 
 
+def validate_optional_bytes(value: object, field_name: str) -> bytes | None:
+    """Validate that ``value`` is ``None`` or a ``bytes`` object."""
+    if value is None:
+        return None
+    return validate_bytes(value, field_name)
+
+
 def validate_seq(seq: object, field_name: str = "seq") -> int:
     """Validate that ``seq`` is an unsigned 64-bit integer."""
     if isinstance(seq, bool) or not isinstance(seq, int):
@@ -22,6 +29,36 @@ def validate_seq(seq: object, field_name: str = "seq") -> int:
     if seq < 0 or seq > MAX_SEQ:
         raise ValueError(f"{field_name} must be in [0, {MAX_SEQ}], got {seq}")
     return seq
+
+
+def resolve_read_seq(read_seq: int | None) -> int:
+    """Resolve optional snapshot ``read_seq``, defaulting ``None`` to ``MAX_SEQ``."""
+    if read_seq is None:
+        return MAX_SEQ
+    return validate_seq(read_seq, "read_seq")
+
+
+def normalize_scan_bounds(
+    start_key: object,
+    end_key: object,
+    inclusive_end: bool,
+) -> tuple[bytes | None, bytes | None, bool]:
+    """Validate scan bounds and return ``(start, end, is_empty_range)``."""
+    start = validate_optional_bytes(start_key, "start_key")
+    end = validate_optional_bytes(end_key, "end_key")
+    empty_range = (
+        start is not None
+        and end is not None
+        and (start > end or (not inclusive_end and start == end))
+    )
+    return start, end, empty_range
+
+
+def past_end_key(user_key: bytes, end_key: bytes | None, inclusive_end: bool) -> bool:
+    """Return ``True`` once ``user_key`` advances past the configured scan upper bound."""
+    if end_key is None:
+        return False
+    return user_key > end_key if inclusive_end else user_key >= end_key
 
 
 class OpType(IntEnum):

@@ -1,6 +1,15 @@
 """StratumDB: crash-safe embedded LSM-tree and MVCC snapshot storage engine."""
 
+from stratumdb.bloom import BloomFilter
 from stratumdb.memtable import SkipListMemTable
+from stratumdb.sstable import (
+    BlockHandle,
+    SSTableChecksumError,
+    SSTableCorruptionError,
+    SSTableMetadata,
+    SSTableReader,
+    SSTableWriter,
+)
 from stratumdb.types import MAX_SEQ, InternalKey, MemTableEntry, OpType
 from stratumdb.wal import (
     FsyncMode,
@@ -10,11 +19,18 @@ from stratumdb.wal import (
 )
 
 __all__ = [
+    "BlockHandle",
+    "BloomFilter",
     "FsyncMode",
     "InternalKey",
     "MAX_SEQ",
     "MemTableEntry",
     "OpType",
+    "SSTableChecksumError",
+    "SSTableCorruptionError",
+    "SSTableMetadata",
+    "SSTableReader",
+    "SSTableWriter",
     "SkipListMemTable",
     "WALCorruptionError",
     "WALRecoveryStats",
