@@ -11,6 +11,9 @@ from stratumdb.types import (
     InternalKey,
     MemTableEntry,
     OpType,
+    normalize_scan_bounds,
+    past_end_key,
+    resolve_read_seq,
     validate_bytes,
     validate_seq,
 )
@@ -24,39 +27,6 @@ class _SkipNode:
     def __init__(self, entry: MemTableEntry | None, level: int) -> None:
         self.entry = entry
         self.forward: list[_SkipNode | None] = [None] * level
-
-
-def _validate_optional_bytes(value: object, field_name: str) -> bytes | None:
-    if value is None:
-        return None
-    return validate_bytes(value, field_name)
-
-
-def _resolve_read_seq(read_seq: int | None) -> int:
-    if read_seq is None:
-        return MAX_SEQ
-    return validate_seq(read_seq, "read_seq")
-
-
-def _normalize_scan_bounds(
-    start_key: object,
-    end_key: object,
-    inclusive_end: bool,
-) -> tuple[bytes | None, bytes | None, bool]:
-    start = _validate_optional_bytes(start_key, "start_key")
-    end = _validate_optional_bytes(end_key, "end_key")
-    empty_range = (
-        start is not None
-        and end is not None
-        and (start > end or (not inclusive_end and start == end))
-    )
-    return start, end, empty_range
-
-
-def _past_end_key(user_key: bytes, end_key: bytes | None, inclusive_end: bool) -> bool:
-    if end_key is None:
-        return False
-    return user_key > end_key if inclusive_end else user_key >= end_key
 
 
 class SkipListMemTable:
@@ -218,7 +188,7 @@ class SkipListMemTable:
     ) -> MemTableEntry | None:
         """Return the newest ``MemTableEntry`` (including tombstones) at ``seq <= read_seq``."""
         key_bytes = validate_bytes(user_key, "user_key")
-        effective_seq = _resolve_read_seq(read_seq)
+        effective_seq = resolve_read_seq(read_seq)
         node = self._traverse(InternalKey.lookup_bound(key_bytes, effective_seq))
         if node is None:
             return None
@@ -247,7 +217,7 @@ class SkipListMemTable:
         inclusive_end: bool = False,
     ) -> Iterator[MemTableEntry]:
         """Yield raw internal entries in ``InternalKey`` order within ``[start_key, end_key)``."""
-        start, end, empty_range = _normalize_scan_bounds(start_key, end_key, inclusive_end)
+        start, end, empty_range = normalize_scan_bounds(start_key, end_key, inclusive_end)
 
         def _iterate() -> Iterator[MemTableEntry]:
             if empty_range:
@@ -260,7 +230,7 @@ class SkipListMemTable:
             while node is not None:
                 entry = node.entry
                 assert entry is not None
-                if _past_end_key(entry.user_key, end, inclusive_end):
+                if past_end_key(entry.user_key, end, inclusive_end):
                     break
                 yield entry
                 node = node.forward[0]
@@ -283,8 +253,8 @@ class SkipListMemTable:
         Bounds default to half-open ``[start_key, end_key)``. Tombstones suppress
         older versions of the same key so deleted keys are not yielded.
         """
-        start, end, empty_range = _normalize_scan_bounds(start_key, end_key, inclusive_end)
-        effective_seq = _resolve_read_seq(read_seq)
+        start, end, empty_range = normalize_scan_bounds(start_key, end_key, inclusive_end)
+        effective_seq = resolve_read_seq(read_seq)
 
         def _iterate() -> Iterator[tuple[bytes, bytes]]:
             if empty_range:
@@ -298,7 +268,7 @@ class SkipListMemTable:
             while node is not None:
                 entry = node.entry
                 assert entry is not None
-                if _past_end_key(entry.user_key, end, inclusive_end):
+                if past_end_key(entry.user_key, end, inclusive_end):
                     break
                 if entry.user_key != last_resolved_key and entry.seq <= effective_seq:
                     last_resolved_key = entry.user_key

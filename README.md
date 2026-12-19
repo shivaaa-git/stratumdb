@@ -10,7 +10,7 @@ flowchart TD
     Engine -->|Append mutation| WAL["CRC32 Write-Ahead Log (Implemented)"]
     Engine -->|Insert sorted MVCC key| ActiveMT["Active SkipListMemTable (Implemented)"]
     ActiveMT -->|Freeze on size threshold| ImmMT["Immutable SkipListMemTable (Planned)"]
-    ImmMT -->|Flush| L0["L0 SSTables + Bloom Filters (Planned)"]
+    ImmMT -->|Flush| L0["L0 SSTables + Bloom Filters (Implemented)"]
     L0 -->|Leveled compaction| L1["L1+ SSTables & MANIFEST (Planned)"]
     Engine -->|Point get & scan at read_seq| ReadPath["Multi-Level K-Way Merge Read Path (Planned)"]
     ActiveMT --> ReadPath
@@ -29,6 +29,10 @@ flowchart TD
   - `SkipListMemTable` supporting `put`, `delete`, `insert`, raw `get_entry`, point `get(..., read_seq=...)`, raw `iter_entries`, and deduplicated tombstone-aware bounded `scan(start_key, end_key, read_seq=...)`
 - **CRC32 Write-Ahead Log (`stratumdb.wal`)**:
   - `WriteAheadLog` with little-endian binary record framing (`magic | crc32 | seq | op | key_len | val_len | key | val`), atomic multi-entry `write_batch` bracketing, configurable `FsyncMode` (`always`, `batch`, `none`), size-based and manual `rotate()` segment rotation, and `recover()` safely truncating torn or bitflipped tail frames without losing prior committed batches
+- **Double-Hashed Bloom Filters (`stratumdb.bloom`)**:
+  - `BloomFilter` using Kirsch-Mitzenmacher double hashing (`blake2b` 128-bit split + prime-sized bitset) calibrated to `bits_per_key` or target false-positive rate, with binary `to_bytes()` / `from_bytes()` serialization
+- **Prefix-Compressed SSTables (`stratumdb.sstable`)**:
+  - `SSTableWriter` and `mmap`-backed `SSTableReader` featuring 4KB prefix-compressed data blocks with periodic restart points, sparse index block, embedded Bloom filter block, per-block CRC32 checksums, and a 64-byte binary footer supporting MVCC `get(..., read_seq=...)` and `scan(...)`
 
 ## Quickstart
 
