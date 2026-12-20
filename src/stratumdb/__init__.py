@@ -1,6 +1,12 @@
 """StratumDB: crash-safe embedded LSM-tree and MVCC snapshot storage engine."""
 
 from stratumdb.bloom import BloomFilter
+from stratumdb.engine import (
+    DEFAULT_MEMTABLE_SIZE_BYTES,
+    DBEngine,
+    DBIterator,
+    WriteBatch,
+)
 from stratumdb.memtable import SkipListMemTable
 from stratumdb.sstable import (
     BlockHandle,
@@ -21,6 +27,9 @@ from stratumdb.wal import (
 __all__ = [
     "BlockHandle",
     "BloomFilter",
+    "DBEngine",
+    "DBIterator",
+    "DEFAULT_MEMTABLE_SIZE_BYTES",
     "FsyncMode",
     "InternalKey",
     "MAX_SEQ",
@@ -35,4 +44,5 @@ __all__ = [
     "WALCorruptionError",
     "WALRecoveryStats",
     "WriteAheadLog",
+    "WriteBatch",
 ]
