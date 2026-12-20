@@ -6,13 +6,13 @@ Crash-safe embedded LSM-tree and MVCC snapshot storage engine in Python 3.11+.
 
 ```mermaid
 flowchart TD
-    Client["Client Writes & Snapshot Reads"] --> Engine["DBEngine & MVCC Tx (Planned)"]
+    Client["Client Writes & Snapshot Reads"] --> Engine["DBEngine (Implemented) & MVCC Tx (Planned)"]
     Engine -->|Append mutation| WAL["CRC32 Write-Ahead Log (Implemented)"]
     Engine -->|Insert sorted MVCC key| ActiveMT["Active SkipListMemTable (Implemented)"]
-    ActiveMT -->|Freeze on size threshold| ImmMT["Immutable SkipListMemTable (Planned)"]
+    ActiveMT -->|Freeze on size threshold| ImmMT["Immutable SkipListMemTable (Implemented)"]
     ImmMT -->|Flush| L0["L0 SSTables + Bloom Filters (Implemented)"]
     L0 -->|Leveled compaction| L1["L1+ SSTables & MANIFEST (Planned)"]
-    Engine -->|Point get & scan at read_seq| ReadPath["Multi-Level K-Way Merge Read Path (Planned)"]
+    Engine -->|Point get & scan at read_seq| ReadPath["Multi-Level K-Way Merge Read Path (Implemented)"]
     ActiveMT --> ReadPath
     ImmMT --> ReadPath
     L0 --> ReadPath
@@ -33,6 +33,9 @@ flowchart TD
   - `BloomFilter` using Kirsch-Mitzenmacher double hashing (`blake2b` 128-bit split + prime-sized bitset) calibrated to `bits_per_key` or target false-positive rate, with binary `to_bytes()` / `from_bytes()` serialization
 - **Prefix-Compressed SSTables (`stratumdb.sstable`)**:
   - `SSTableWriter` and `mmap`-backed `SSTableReader` featuring 4KB prefix-compressed data blocks with periodic restart points, sparse index block, embedded Bloom filter block, per-block CRC32 checksums, and a 64-byte binary footer supporting MVCC `get(..., read_seq=...)` and `scan(...)`
+- **Storage Engine & K-Way Merge Iterator (`stratumdb.engine`)**:
+  - `DBEngine` and `WriteBatch` coordinating durable WAL appends, active-to-immutable MemTable rotation, atomic L0 SSTable flushes with sealed WAL segment pruning, cold reopen recovery, and multi-level read precedence (`Active -> Immutable -> L0 -> L1+`)
+  - `DBIterator` performing lazy deduplicating k-way merges across MemTables and SSTable levels while hiding overwritten versions and tombstones relative to `read_seq`
 
 ## Quickstart
 
@@ -43,22 +46,19 @@ pip install -e ".[dev]"
 ```
 
 ```python
-from stratumdb import SkipListMemTable
+from tempfile import TemporaryDirectory
+from stratumdb import DBEngine, WriteBatch
 
-mem = SkipListMemTable()
-mem.put(b"user:1", b"alice", seq=1)
-mem.put(b"user:2", b"bob", seq=2)
-mem.put(b"user:1", b"alice-v2", seq=3)
-mem.delete(b"user:2", seq=4)
+with TemporaryDirectory() as tmpdir, DBEngine(tmpdir, memtable_size_bytes=4096) as db:
+    s1 = db.put(b"user:1", b"alice")
+    db.write_batch(WriteBatch().put(b"user:2", b"bob").put(b"user:1", b"alice-v2"))
+    db.flush()
+    db.delete(b"user:2")
 
-assert mem.get(b"user:1", read_seq=1) == b"alice"
-assert mem.get(b"user:1", read_seq=4) == b"alice-v2"
-assert mem.get(b"user:2", read_seq=2) == b"bob"
-assert mem.get(b"user:2", read_seq=4) is None
-
-assert list(mem.scan(b"user:1", b"user:3", read_seq=4)) == [
-    (b"user:1", b"alice-v2"),
-]
+    assert db.get(b"user:1", read_seq=s1) == b"alice"
+    assert db.get(b"user:1") == b"alice-v2"
+    assert db.get(b"user:2") is None
+    assert list(db.scan(b"user:1", b"user:3")) == [(b"user:1", b"alice-v2")]
 ```
 
 ## Verification
