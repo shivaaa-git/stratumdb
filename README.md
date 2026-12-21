@@ -11,7 +11,7 @@ flowchart TD
     Engine -->|Insert sorted MVCC key| ActiveMT["Active SkipListMemTable (Implemented)"]
     ActiveMT -->|Freeze on size threshold| ImmMT["Immutable SkipListMemTable (Implemented)"]
     ImmMT -->|Flush| L0["L0 SSTables + Bloom Filters (Implemented)"]
-    L0 -->|Leveled compaction| L1["L1+ SSTables & MANIFEST (Planned)"]
+    L0 -->|Leveled compaction| L1["L1+ SSTables & MANIFEST (Implemented)"]
     Engine -->|Point get & scan at read_seq| ReadPath["Multi-Level K-Way Merge Read Path (Implemented)"]
     ActiveMT --> ReadPath
     ImmMT --> ReadPath
@@ -34,8 +34,12 @@ flowchart TD
 - **Prefix-Compressed SSTables (`stratumdb.sstable`)**:
   - `SSTableWriter` and `mmap`-backed `SSTableReader` featuring 4KB prefix-compressed data blocks with periodic restart points, sparse index block, embedded Bloom filter block, per-block CRC32 checksums, and a 64-byte binary footer supporting MVCC `get(..., read_seq=...)` and `scan(...)`
 - **Storage Engine & K-Way Merge Iterator (`stratumdb.engine`)**:
-  - `DBEngine` and `WriteBatch` coordinating durable WAL appends, active-to-immutable MemTable rotation, atomic L0 SSTable flushes with sealed WAL segment pruning, cold reopen recovery, and multi-level read precedence (`Active -> Immutable -> L0 -> L1+`)
+  - `DBEngine` and `WriteBatch` coordinating durable WAL appends, active-to-immutable MemTable rotation, atomic L0 SSTable flushes with sealed WAL segment pruning, cold reopen recovery, leveled compaction (`compact()`, `maybe_compact()`, `auto_compact=True`), and multi-level read precedence (`Active -> Immutable -> L0 -> L1+`)
   - `DBIterator` performing lazy deduplicating k-way merges across MemTables and SSTable levels while hiding overwritten versions and tombstones relative to `read_seq`
+- **MANIFEST VersionLog (`stratumdb.manifest`)**:
+  - `Manifest` and `VersionEdit` / `VersionSet` tracking live SSTable levels, sequence watermarks, monotonic file IDs, and round-robin compaction pointers in a CRC32-framed append log with torn-tail recovery and atomic `checkpoint()` log compaction
+- **Leveled Compaction Engine (`stratumdb.compactor`)**:
+  - `Compactor` implementing L0-to-L1+ overlapping key-range selection, user-key-aligned output SSTable splitting, k-way merge compaction, trivial moves, Bloom-assisted safe tombstone dropping (respecting `oldest_snapshot_seq` watermarks), and `gc_orphaned_sstables()` startup cleanup of orphaned SSTable files left by mid-compaction crashes
 
 ## Quickstart
 
@@ -59,6 +63,9 @@ with TemporaryDirectory() as tmpdir, DBEngine(tmpdir, memtable_size_bytes=4096) 
     assert db.get(b"user:1") == b"alice-v2"
     assert db.get(b"user:2") is None
     assert list(db.scan(b"user:1", b"user:3")) == [(b"user:1", b"alice-v2")]
+
+    db.compact()
+    assert db.sstable_count(0) == 0
 ```
 
 ## Verification
