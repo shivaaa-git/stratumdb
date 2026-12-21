@@ -365,6 +365,8 @@ def test_cold_reopen_recovery_across_multiple_flushes(tmp_path: Path) -> None:
     for i in range(60):
         db.put(f"item:{i:03d}".encode(), f"v1:{i:03d}-abcdef".encode())
     assert db.sstable_count(0) >= 4
+    # Flush the leftover active MemTable tail so the writes below stay buffered in WAL.
+    db.flush()
 
     # Write unflushed overwrites, deletes, and batches into active MemTable/WAL
     db.write_batch(
@@ -375,6 +377,7 @@ def test_cold_reopen_recovery_across_multiple_flushes(tmp_path: Path) -> None:
     )
     db.delete(b"item:010")
     db.put(b"item:015", b"v2:015")
+    assert db.active_memtable_count == 5
     expected_last_seq = db.last_seq
     expected_sst_count = db.sstable_count(0)
     expected_scan = list(db.scan())
@@ -388,7 +391,12 @@ def test_cold_reopen_recovery_across_multiple_flushes(tmp_path: Path) -> None:
     with wal_files[-1].open("ab") as fh:
         fh.write(b"SWAL\xde\xad\xbe\xef\x00\x00")
 
-    reopened = DBEngine(db_dir, memtable_size_bytes=320, fsync_mode=FsyncMode.BATCH)
+    reopened = DBEngine(
+        db_dir,
+        memtable_size_bytes=1024,
+        fsync_mode=FsyncMode.BATCH,
+        auto_flush=False,
+    )
     assert not stale_tmp.exists()
     assert reopened.sstable_count(0) == expected_sst_count
     assert reopened.last_seq == expected_last_seq
