@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from enum import IntEnum
+from pathlib import Path
 
 MAX_SEQ: int = (1 << 64) - 1
 
@@ -29,6 +31,38 @@ def validate_seq(seq: object, field_name: str = "seq") -> int:
     if seq < 0 or seq > MAX_SEQ:
         raise ValueError(f"{field_name} must be in [0, {MAX_SEQ}], got {seq}")
     return seq
+
+
+def validate_positive_int(value: object, field_name: str) -> int:
+    """Validate that ``value`` is a non-boolean integer ``>= 1``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field_name} must be an int, got {type(value).__name__}")
+    if value < 1:
+        raise ValueError(f"{field_name} must be >= 1, got {value}")
+    return value
+
+
+def validate_non_negative_int(value: object, field_name: str) -> int:
+    """Validate that ``value`` is a non-boolean integer ``>= 0``."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{field_name} must be an int, got {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"{field_name} must be >= 0, got {value}")
+    return value
+
+
+def fsync_dir(directory: Path) -> None:
+    """Best-effort ``os.fsync`` on a directory file descriptor for rename durability."""
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def resolve_read_seq(read_seq: int | None) -> int:

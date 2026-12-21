@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import heapq
-import os
-import re
 import threading
+import weakref
 from bisect import bisect_left
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import suppress
@@ -13,6 +12,28 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from stratumdb.bloom import DEFAULT_BITS_PER_KEY
+from stratumdb.compactor import (
+    DEFAULT_L0_COMPACTION_TRIGGER,
+    DEFAULT_L1_MAX_BYTES,
+    DEFAULT_LEVEL_SIZE_MULTIPLIER,
+    DEFAULT_MAX_LEVELS,
+    DEFAULT_TARGET_FILE_SIZE_BYTES,
+    CompactionConfig,
+    CompactionResult,
+    CompactionStats,
+    Compactor,
+    gc_orphaned_sstables,
+    parse_sst_file_id,
+    sst_filename,
+)
+from stratumdb.manifest import (
+    DEFAULT_COMPARATOR_NAME,
+    FileMetaData,
+    Manifest,
+    ManifestRecoveryStats,
+    VersionEdit,
+    VersionSet,
+)
 from stratumdb.memtable import SkipListMemTable
 from stratumdb.sstable import (
     DEFAULT_BLOCK_SIZE,
@@ -25,10 +46,13 @@ from stratumdb.types import (
     InternalKey,
     MemTableEntry,
     OpType,
+    fsync_dir,
     normalize_scan_bounds,
     past_end_key,
     resolve_read_seq,
     validate_bytes,
+    validate_non_negative_int,
+    validate_positive_int,
     validate_seq,
 )
 from stratumdb.wal import (
@@ -39,7 +63,6 @@ from stratumdb.wal import (
 )
 
 DEFAULT_MEMTABLE_SIZE_BYTES: int = 4 * 1024 * 1024
-_SST_PATTERN = re.compile(r"^(\d+)\.sst$")
 
 _HeapItem = tuple[InternalKey, int, MemTableEntry, Iterator[MemTableEntry]]
 
@@ -78,14 +101,6 @@ class _SortedLevel:
         return cls(tables=tuple(ordered), max_keys=tuple(max_keys), max_seq=max_seq)
 
 
-def _validate_positive_int(value: object, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{field_name} must be an int, got {type(value).__name__}")
-    if value < 1:
-        raise ValueError(f"{field_name} must be >= 1, got {value}")
-    return value
-
-
 def _validate_bits_per_key(value: object) -> int | None:
     if value is None:
         return None
@@ -96,29 +111,20 @@ def _validate_bits_per_key(value: object) -> int | None:
     return value
 
 
-def _validate_non_negative_int(value: object, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise TypeError(f"{field_name} must be an int, got {type(value).__name__}")
-    if value < 0:
-        raise ValueError(f"{field_name} must be >= 0, got {value}")
-    return value
-
-
-def _sst_filename(file_id: int) -> str:
-    return f"{file_id:06d}.sst"
-
-
-def _fsync_dir(directory: Path) -> None:
-    try:
-        fd = os.open(directory, os.O_RDONLY)
-    except OSError:
-        return
-    try:
-        os.fsync(fd)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
+def _file_meta_from_reader(
+    level: int, file_id: int, reader: SSTableReader
+) -> FileMetaData:
+    meta = reader.metadata
+    return FileMetaData(
+        level=level,
+        file_id=file_id,
+        file_size=reader.file_size,
+        entry_count=meta.entry_count,
+        min_key=meta.min_key,
+        max_key=meta.max_key,
+        min_seq=meta.min_seq,
+        max_seq=meta.max_seq,
+    )
 
 
 def _close_iterator(it: object) -> None:
@@ -343,6 +349,7 @@ class DBIterator:
         end_key: bytes | None = None,
         inclusive_end: bool = False,
         ensure_open: Callable[[], None] | None = None,
+        on_close: Callable[[], None] | None = None,
     ) -> None:
         start, end, empty_range = normalize_scan_bounds(start_key, end_key, inclusive_end)
         self._read_seq = resolve_read_seq(read_seq)
@@ -350,6 +357,8 @@ class DBIterator:
         self._end_key = end
         self._inclusive_end = inclusive_end
         self._ensure_open = ensure_open
+        self._on_close = on_close
+        self._notified_close = False
         self._closed = False
         self._exhausted = empty_range
         self._last_resolved_key: bytes | None = None
@@ -382,6 +391,14 @@ class DBIterator:
         for it in self._source_iters:
             _close_iterator(it)
         self._source_iters.clear()
+
+    def _notify_closed(self) -> None:
+        if self._notified_close:
+            return
+        self._notified_close = True
+        if self._on_close is not None:
+            with suppress(Exception):
+                self._on_close()
 
     def _init_heap(self) -> None:
         heap: list[_HeapItem] = []
@@ -436,6 +453,7 @@ class DBIterator:
 
         self._exhausted = True
         self._close_source_iters()
+        self._notify_closed()
         raise StopIteration
 
     def close(self) -> None:
@@ -448,10 +466,11 @@ class DBIterator:
         if self._heap is not None:
             self._heap.clear()
         self._close_source_iters()
+        self._notify_closed()
 
 
 class DBEngine:
-    """Crash-safe LSM-tree storage engine with WAL recovery, L0 flushes, and k-way scans."""
+    """Crash-safe LSM-tree storage engine with WAL, MANIFEST, compaction, and scans."""
 
     def __init__(
         self,
@@ -465,20 +484,45 @@ class DBEngine:
         restart_interval: int = DEFAULT_RESTART_INTERVAL,
         bits_per_key: int | None = DEFAULT_BITS_PER_KEY,
         auto_flush: bool = True,
+        auto_compact: bool = False,
+        l0_compaction_trigger: int = DEFAULT_L0_COMPACTION_TRIGGER,
+        l1_max_bytes: int = DEFAULT_L1_MAX_BYTES,
+        level_size_multiplier: int = DEFAULT_LEVEL_SIZE_MULTIPLIER,
+        target_file_size_bytes: int = DEFAULT_TARGET_FILE_SIZE_BYTES,
+        max_levels: int = DEFAULT_MAX_LEVELS,
+        manifest_fsync: bool = True,
         strict_wal_recovery: bool = False,
+        strict_manifest_recovery: bool = False,
         verify_sstables_on_open: bool = False,
         create_if_missing: bool = True,
     ) -> None:
         self._db_dir = Path(db_dir)
-        self._memtable_size_bytes = _validate_positive_int(
+        self._memtable_size_bytes = validate_positive_int(
             memtable_size_bytes, "memtable_size_bytes"
         )
-        self._block_size = _validate_positive_int(block_size, "block_size")
-        self._restart_interval = _validate_positive_int(restart_interval, "restart_interval")
+        self._block_size = validate_positive_int(block_size, "block_size")
+        self._restart_interval = validate_positive_int(restart_interval, "restart_interval")
         self._bits_per_key = _validate_bits_per_key(bits_per_key)
-        if not isinstance(auto_flush, bool):
-            raise TypeError(f"auto_flush must be a bool, got {type(auto_flush).__name__}")
+        for flag_name, flag_val in (
+            ("auto_flush", auto_flush),
+            ("auto_compact", auto_compact),
+            ("manifest_fsync", manifest_fsync),
+            ("strict_manifest_recovery", strict_manifest_recovery),
+        ):
+            if not isinstance(flag_val, bool):
+                raise TypeError(f"{flag_name} must be a bool, got {type(flag_val).__name__}")
         self._auto_flush = auto_flush
+        self._auto_compact = auto_compact
+        self._compaction_config = CompactionConfig(
+            l0_compaction_trigger=l0_compaction_trigger,
+            l1_max_bytes=l1_max_bytes,
+            level_size_multiplier=level_size_multiplier,
+            target_file_size_bytes=target_file_size_bytes,
+            max_levels=max_levels,
+            block_size=self._block_size,
+            restart_interval=self._restart_interval,
+            bits_per_key=self._bits_per_key,
+        )
 
         if self._db_dir.exists():
             if not self._db_dir.is_dir():
@@ -490,6 +534,7 @@ class DBEngine:
 
         self._wal_dir = self._db_dir / "wal"
         self._sst_dir = self._db_dir / "sst"
+        self._manifest_path = self._db_dir / "MANIFEST"
         self._wal_dir.mkdir(parents=True, exist_ok=True)
         self._sst_dir.mkdir(parents=True, exist_ok=True)
 
@@ -499,14 +544,23 @@ class DBEngine:
         self._immutable_memtables: list[tuple[SkipListMemTable, int | None]] = []
         self._l0_tables: list[SSTableReader] = []
         self._sorted_levels: dict[int, _SortedLevel] = {}
+        self._readers_by_id: dict[int, SSTableReader] = {}
+        self._retired_readers: list[SSTableReader] = []
+        self._active_iterators: weakref.WeakSet[DBIterator] = weakref.WeakSet()
         self._next_file_id = 1
         self._last_seq = 0
         self._next_seq = 1
+        self._last_gc_files: tuple[Path, ...] = ()
+        self._last_compaction_stats: tuple[CompactionStats, ...] = ()
         self._wal: WriteAheadLog | None = None
+        self._manifest: Manifest | None = None
+        self._compactor: Compactor | None = None
 
         try:
-            max_flushed_seq = self._load_existing_sstables(
-                verify_all_blocks=verify_sstables_on_open
+            max_flushed_seq = self._load_existing_state(
+                verify_all_blocks=verify_sstables_on_open,
+                manifest_fsync=manifest_fsync,
+                strict_manifest_recovery=strict_manifest_recovery,
             )
             wal = WriteAheadLog(
                 self._wal_dir,
@@ -541,7 +595,15 @@ class DBEngine:
         restart_interval: int = DEFAULT_RESTART_INTERVAL,
         bits_per_key: int | None = DEFAULT_BITS_PER_KEY,
         auto_flush: bool = True,
+        auto_compact: bool = False,
+        l0_compaction_trigger: int = DEFAULT_L0_COMPACTION_TRIGGER,
+        l1_max_bytes: int = DEFAULT_L1_MAX_BYTES,
+        level_size_multiplier: int = DEFAULT_LEVEL_SIZE_MULTIPLIER,
+        target_file_size_bytes: int = DEFAULT_TARGET_FILE_SIZE_BYTES,
+        max_levels: int = DEFAULT_MAX_LEVELS,
+        manifest_fsync: bool = True,
         strict_wal_recovery: bool = False,
+        strict_manifest_recovery: bool = False,
         verify_sstables_on_open: bool = False,
         create_if_missing: bool = True,
     ) -> DBEngine:
@@ -556,7 +618,15 @@ class DBEngine:
             restart_interval=restart_interval,
             bits_per_key=bits_per_key,
             auto_flush=auto_flush,
+            auto_compact=auto_compact,
+            l0_compaction_trigger=l0_compaction_trigger,
+            l1_max_bytes=l1_max_bytes,
+            level_size_multiplier=level_size_multiplier,
+            target_file_size_bytes=target_file_size_bytes,
+            max_levels=max_levels,
+            manifest_fsync=manifest_fsync,
             strict_wal_recovery=strict_wal_recovery,
+            strict_manifest_recovery=strict_manifest_recovery,
             verify_sstables_on_open=verify_sstables_on_open,
             create_if_missing=create_if_missing,
         )
@@ -567,41 +637,105 @@ class DBEngine:
             with suppress(Exception):
                 self._wal.close()
             self._wal = None
-        for reader in self._all_readers():
+        if self._manifest is not None:
+            with suppress(Exception):
+                self._manifest.close()
+            self._manifest = None
+        for reader in [*self._all_readers(), *self._retired_readers]:
             with suppress(Exception):
                 reader.close()
         self._l0_tables.clear()
         self._sorted_levels.clear()
+        self._readers_by_id.clear()
+        self._retired_readers.clear()
 
-    def _load_existing_sstables(self, *, verify_all_blocks: bool) -> int | None:
-        discovered: list[tuple[int, Path]] = []
-        max_file_id = 0
-        for child in self._sst_dir.iterdir():
-            if not child.is_file():
-                continue
-            if child.name.startswith(".") and child.name.endswith(".tmp"):
-                child.unlink(missing_ok=True)
-                continue
-            match = _SST_PATTERN.match(child.name)
-            if match is not None:
-                file_id = int(match.group(1))
-                max_file_id = max(max_file_id, file_id)
-                discovered.append((file_id, child))
+    def _load_existing_state(
+        self,
+        *,
+        verify_all_blocks: bool,
+        manifest_fsync: bool,
+        strict_manifest_recovery: bool,
+    ) -> int | None:
+        manifest_exists = self._manifest_path.exists()
+        manifest = Manifest(self._manifest_path, fsync=manifest_fsync)
+        self._manifest = manifest
+        version_set = manifest.recover(strict=strict_manifest_recovery)
 
-        # Load newest L0 SSTables first so L0 lookup order matches flush recency.
-        discovered.sort(key=lambda item: item[0], reverse=True)
         max_flushed_seq: int | None = None
-        for _, sst_path in discovered:
-            reader = SSTableReader.open(sst_path, verify_all_blocks=verify_all_blocks)
-            self._l0_tables.append(reader)
-            if reader.metadata.max_seq is not None:
-                max_flushed_seq = (
-                    reader.metadata.max_seq
-                    if max_flushed_seq is None
-                    else max(max_flushed_seq, reader.metadata.max_seq)
-                )
+        if manifest_exists:
+            self._last_gc_files = gc_orphaned_sstables(
+                self._sst_dir, version_set.live_file_ids()
+            )
+            for lvl in version_set.populated_levels():
+                level_readers: list[SSTableReader] = []
+                for meta in version_set.files_at(lvl):
+                    sst_path = self._sst_dir / sst_filename(meta.file_id)
+                    reader = SSTableReader.open(
+                        sst_path, verify_all_blocks=verify_all_blocks
+                    )
+                    self._readers_by_id[meta.file_id] = reader
+                    level_readers.append(reader)
+                if lvl == 0:
+                    self._l0_tables.extend(level_readers)
+                else:
+                    self._sorted_levels[lvl] = _SortedLevel.from_tables(level_readers)
 
-        self._next_file_id = max_file_id + 1
+            max_sst_seq = max(
+                (
+                    reader.metadata.max_seq
+                    for reader in self._all_readers()
+                    if reader.metadata.max_seq is not None
+                ),
+                default=None,
+            )
+            if version_set.last_seq > 0 or max_sst_seq is not None:
+                max_flushed_seq = max(version_set.last_seq, max_sst_seq or 0)
+            self._next_file_id = version_set.next_file_id
+        else:
+            # Fresh database or legacy pre-MANIFEST SSTable directory bootstrap.
+            discovered: list[tuple[int, Path]] = []
+            max_file_id = 0
+            for child in self._sst_dir.iterdir():
+                if not child.is_file():
+                    continue
+                if child.name.startswith(".") and child.name.endswith(".tmp"):
+                    child.unlink(missing_ok=True)
+                    continue
+                file_id = parse_sst_file_id(child.name)
+                if file_id is not None and file_id >= 1:
+                    max_file_id = max(max_file_id, file_id)
+                    discovered.append((file_id, child))
+
+            discovered.sort(key=lambda item: item[0], reverse=True)
+            bootstrap_files: list[FileMetaData] = []
+            for file_id, sst_path in discovered:
+                reader = SSTableReader.open(sst_path, verify_all_blocks=verify_all_blocks)
+                self._l0_tables.append(reader)
+                self._readers_by_id[file_id] = reader
+                bootstrap_files.append(_file_meta_from_reader(0, file_id, reader))
+                if reader.metadata.max_seq is not None:
+                    max_flushed_seq = (
+                        reader.metadata.max_seq
+                        if max_flushed_seq is None
+                        else max(max_flushed_seq, reader.metadata.max_seq)
+                    )
+
+            self._next_file_id = max_file_id + 1
+            manifest.append_edit(
+                VersionEdit(
+                    added_files=tuple(bootstrap_files),
+                    next_file_id=self._next_file_id,
+                    last_seq=max_flushed_seq or 0,
+                    comparator_name=DEFAULT_COMPARATOR_NAME,
+                )
+            )
+            fsync_dir(self._db_dir)
+
+        self._compactor = Compactor(
+            self._sst_dir,
+            manifest,
+            config=self._compaction_config,
+        )
         return max_flushed_seq
 
     @property
@@ -618,6 +752,40 @@ class DBEngine:
     def sst_dir(self) -> Path:
         """Directory holding immutable SSTable files."""
         return self._sst_dir
+
+    @property
+    def manifest_path(self) -> Path:
+        """Path to the MANIFEST VersionEdit append log."""
+        return self._manifest_path
+
+    @property
+    def manifest(self) -> Manifest:
+        """Active :class:`Manifest` managing LSM version history."""
+        assert self._manifest is not None
+        return self._manifest
+
+    @property
+    def version_set(self) -> VersionSet:
+        """Current :class:`VersionSet` snapshot recorded by MANIFEST."""
+        assert self._manifest is not None
+        return self._manifest.version_set
+
+    @property
+    def last_gc_files(self) -> tuple[Path, ...]:
+        """Orphaned SSTable/temp paths removed at database startup."""
+        return self._last_gc_files
+
+    @property
+    def last_manifest_recovery(self) -> ManifestRecoveryStats | None:
+        """MANIFEST recovery statistics recorded when this engine opened."""
+        assert self._manifest is not None
+        return self._manifest.last_recovery
+
+    @property
+    def last_compaction_stats(self) -> tuple[CompactionStats, ...]:
+        """Metrics from the most recent compaction run."""
+        with self._lock:
+            return self._last_compaction_stats
 
     @property
     def is_closed(self) -> bool:
@@ -690,11 +858,27 @@ class DBEngine:
                 return len(self._l0_tables) + sum(
                     len(lvl.tables) for lvl in self._sorted_levels.values()
                 )
-            lvl = _validate_non_negative_int(level, "level")
+            lvl = validate_non_negative_int(level, "level")
             if lvl == 0:
                 return len(self._l0_tables)
             sorted_lvl = self._sorted_levels.get(lvl)
             return len(sorted_lvl.tables) if sorted_lvl is not None else 0
+
+    def level_bytes(self, level: int | None = None) -> int:
+        """Return total SSTable byte size across all levels or a single ``level``."""
+        with self._lock:
+            self._ensure_open()
+            if level is None:
+                return sum(reader.file_size for reader in self._all_readers())
+            lvl = validate_non_negative_int(level, "level")
+            if lvl == 0:
+                return sum(reader.file_size for reader in self._l0_tables)
+            sorted_lvl = self._sorted_levels.get(lvl)
+            return (
+                sum(reader.file_size for reader in sorted_lvl.tables)
+                if sorted_lvl is not None
+                else 0
+            )
 
     def sstables(self, level: int | None = None) -> tuple[SSTableReader, ...]:
         """Return open SSTables in read-precedence order (all levels or a single level)."""
@@ -702,7 +886,7 @@ class DBEngine:
             self._ensure_open()
             if level is None:
                 return tuple(self._all_readers())
-            lvl = _validate_non_negative_int(level, "level")
+            lvl = validate_non_negative_int(level, "level")
             if lvl == 0:
                 return tuple(self._l0_tables)
             sorted_lvl = self._sorted_levels.get(lvl)
@@ -712,24 +896,57 @@ class DBEngine:
         self, path_or_reader: str | Path | SSTableReader, *, level: int = 0
     ) -> SSTableReader:
         """Attach an existing SSTable to ``level`` (used for multi-level integration)."""
-        lvl = _validate_non_negative_int(level, "level")
+        lvl = validate_non_negative_int(level, "level")
         with self._lock:
             self._ensure_open()
-            if isinstance(path_or_reader, SSTableReader):
-                reader = path_or_reader
-            else:
-                reader = SSTableReader.open(path_or_reader)
-            match = _SST_PATTERN.match(reader.path.name)
-            if match is not None:
-                self._next_file_id = max(self._next_file_id, int(match.group(1)) + 1)
+            opened_here = not isinstance(path_or_reader, SSTableReader)
+            reader = (
+                path_or_reader
+                if isinstance(path_or_reader, SSTableReader)
+                else SSTableReader.open(path_or_reader)
+            )
+            file_id = parse_sst_file_id(reader.path.name)
+            try:
+                if lvl == 0:
+                    new_sorted = None
+                else:
+                    existing = self._sorted_levels.get(lvl)
+                    tables = list(existing.tables) if existing is not None else []
+                    tables.append(reader)
+                    new_sorted = _SortedLevel.from_tables(tables)
+            except BaseException:
+                if opened_here:
+                    reader.close()
+                raise
+
+            if (
+                self._manifest is not None
+                and file_id is not None
+                and file_id >= 1
+                and reader.path.parent == self._sst_dir
+            ):
+                file_meta = _file_meta_from_reader(lvl, file_id, reader)
+                try:
+                    self._manifest.append_edit(
+                        VersionEdit(
+                            added_files=(file_meta,),
+                            next_file_id=max(self._next_file_id, file_id + 1),
+                        )
+                    )
+                except BaseException:
+                    if opened_here:
+                        reader.close()
+                    raise
 
             if lvl == 0:
                 self._l0_tables.insert(0, reader)
             else:
-                existing = self._sorted_levels.get(lvl)
-                tables = list(existing.tables) if existing is not None else []
-                tables.append(reader)
-                self._sorted_levels[lvl] = _SortedLevel.from_tables(tables)
+                assert new_sorted is not None
+                self._sorted_levels[lvl] = new_sorted
+
+            if file_id is not None and file_id >= 1:
+                self._next_file_id = max(self._next_file_id, file_id + 1)
+                self._readers_by_id[file_id] = reader
             return reader
 
     def _append_single_entry(self, op_type: OpType, key_bytes: bytes, val_bytes: bytes) -> int:
@@ -810,8 +1027,142 @@ class DBEngine:
             self._ensure_open()
             return self._freeze_active_locked()
 
+    def _allocate_file_id_locked(self) -> int:
+        file_id = self._next_file_id
+        self._next_file_id = file_id + 1
+        return file_id
+
+    def _reclaim_retired_readers_locked(self) -> None:
+        if self._closed or self._active_iterators or not self._retired_readers:
+            return
+        for reader in self._retired_readers:
+            with suppress(Exception):
+                reader.close()
+        self._retired_readers.clear()
+
+    def _apply_compaction_result_locked(self, result: CompactionResult) -> None:
+        assert self._manifest is not None
+        self._next_file_id = max(
+            self._next_file_id, self._manifest.version_set.next_file_id
+        )
+
+        if result.plan.is_trivial_move:
+            src = result.plan.source_files[0]
+            dst = result.added_files[0]
+            src_lvl = self._sorted_levels.get(src.level)
+            if src_lvl is not None:
+                remaining = [
+                    r for r in src_lvl.tables if parse_sst_file_id(r.path.name) != src.file_id
+                ]
+                if remaining:
+                    self._sorted_levels[src.level] = _SortedLevel.from_tables(remaining)
+                else:
+                    self._sorted_levels.pop(src.level, None)
+            moved_reader = self._readers_by_id.get(src.file_id)
+            if moved_reader is None:
+                moved_reader = SSTableReader.open(self._sst_dir / sst_filename(dst.file_id))
+                self._readers_by_id[dst.file_id] = moved_reader
+            dst_lvl = self._sorted_levels.get(dst.level)
+            dst_tables = list(dst_lvl.tables) if dst_lvl is not None else []
+            dst_tables.append(moved_reader)
+            self._sorted_levels[dst.level] = _SortedLevel.from_tables(dst_tables)
+            return
+
+        new_readers: list[tuple[FileMetaData, SSTableReader]] = []
+        try:
+            for meta in result.added_files:
+                new_path = self._sst_dir / sst_filename(meta.file_id)
+                new_readers.append((meta, SSTableReader.open(new_path)))
+        except BaseException:
+            for _, reader in new_readers:
+                with suppress(Exception):
+                    reader.close()
+            raise
+
+        deleted_ids_by_level: dict[int, set[int]] = {}
+        for meta in result.deleted_files:
+            deleted_ids_by_level.setdefault(meta.level, set()).add(meta.file_id)
+
+        old_readers: list[SSTableReader] = []
+        for meta in result.deleted_files:
+            old_reader = self._readers_by_id.pop(meta.file_id, None)
+            if old_reader is not None:
+                old_readers.append(old_reader)
+
+        if 0 in deleted_ids_by_level:
+            del_l0 = deleted_ids_by_level[0]
+            self._l0_tables = [
+                r
+                for r in self._l0_tables
+                if parse_sst_file_id(r.path.name) not in del_l0
+            ]
+
+        for lvl, del_ids in deleted_ids_by_level.items():
+            if lvl == 0:
+                continue
+            existing = self._sorted_levels.get(lvl)
+            if existing is None:
+                continue
+            kept = [
+                r
+                for r in existing.tables
+                if parse_sst_file_id(r.path.name) not in del_ids
+            ]
+            if kept:
+                self._sorted_levels[lvl] = _SortedLevel.from_tables(kept)
+            else:
+                self._sorted_levels.pop(lvl, None)
+
+        target_lvl = result.plan.target_level
+        if target_lvl == 0:
+            for meta, reader in reversed(new_readers):
+                self._l0_tables.insert(0, reader)
+                self._readers_by_id[meta.file_id] = reader
+        elif new_readers:
+            existing_target = self._sorted_levels.get(target_lvl)
+            combined = list(existing_target.tables) if existing_target is not None else []
+            for meta, reader in new_readers:
+                combined.append(reader)
+                self._readers_by_id[meta.file_id] = reader
+            self._sorted_levels[target_lvl] = _SortedLevel.from_tables(combined)
+
+        if self._active_iterators:
+            self._retired_readers.extend(old_readers)
+        else:
+            for old_reader in old_readers:
+                with suppress(Exception):
+                    old_reader.close()
+
+        unlinked = False
+        for meta in result.deleted_files:
+            old_path = self._sst_dir / sst_filename(meta.file_id)
+            if old_path.exists():
+                old_path.unlink(missing_ok=True)
+                unlinked = True
+        if unlinked:
+            fsync_dir(self._sst_dir)
+
+    def _maybe_compact_locked(
+        self,
+        *,
+        oldest_snapshot_seq: int | None = None,
+    ) -> list[CompactionStats]:
+        assert self._compactor is not None
+        results = self._compactor.maybe_compact(
+            oldest_snapshot_seq=oldest_snapshot_seq,
+            readers_by_id=self._readers_by_id,
+            allocate_file_id=self._allocate_file_id_locked,
+            unlink_deleted=False,
+            on_step=self._apply_compaction_result_locked,
+        )
+        stats = [res.stats for res in results]
+        if stats:
+            self._last_compaction_stats = tuple(stats)
+        return stats
+
     def _flush_immutables_locked(self) -> list[SSTableMetadata]:
         assert self._wal is not None
+        assert self._manifest is not None
         flushed: list[SSTableMetadata] = []
         # Flush oldest immutable MemTable first so L0 maintains chronological recency.
         while self._immutable_memtables:
@@ -820,27 +1171,56 @@ class DBEngine:
                 self._immutable_memtables.pop()
                 continue
 
-            file_id = self._next_file_id
-            sst_path = self._sst_dir / _sst_filename(file_id)
-            meta = SSTableWriter.build(
-                sst_path,
-                imm.iter_entries(),
-                block_size=self._block_size,
-                restart_interval=self._restart_interval,
-                bits_per_key=self._bits_per_key,
-            )
+            file_id = self._allocate_file_id_locked()
+            sst_path = self._sst_dir / sst_filename(file_id)
+            try:
+                meta = SSTableWriter.build(
+                    sst_path,
+                    imm.iter_entries(),
+                    block_size=self._block_size,
+                    restart_interval=self._restart_interval,
+                    bits_per_key=self._bits_per_key,
+                )
+            except BaseException:
+                self._next_file_id = file_id
+                raise
+
+            reader: SSTableReader | None = None
             try:
                 reader = SSTableReader.open(sst_path)
+                fsync_dir(self._sst_dir)
+                file_meta = _file_meta_from_reader(0, file_id, reader)
+                edit_last_seq = max(
+                    self._manifest.version_set.last_seq, imm.max_seq or 0
+                )
+                self._manifest.append_edit(
+                    VersionEdit(
+                        added_files=(file_meta,),
+                        next_file_id=file_id + 1,
+                        last_seq=edit_last_seq,
+                        wal_min_segment_id=seal_seg_id,
+                    )
+                )
             except BaseException:
+                if reader is not None:
+                    with suppress(Exception):
+                        reader.close()
                 sst_path.unlink(missing_ok=True)
+                self._next_file_id = file_id
                 raise
-            self._next_file_id = file_id + 1
+
+            self._next_file_id = max(
+                self._next_file_id, self._manifest.version_set.next_file_id
+            )
             self._l0_tables.insert(0, reader)
+            self._readers_by_id[file_id] = reader
             self._immutable_memtables.pop()
-            _fsync_dir(self._sst_dir)
             if seal_seg_id is not None:
                 self._wal.delete_segments_before(seal_seg_id)
             flushed.append(meta)
+
+        if flushed and self._auto_compact:
+            self._maybe_compact_locked()
         return flushed
 
     def flush(self) -> SSTableMetadata | None:
@@ -850,6 +1230,53 @@ class DBEngine:
             self._freeze_active_locked()
             flushed = self._flush_immutables_locked()
             return flushed[-1] if flushed else None
+
+    def maybe_compact(
+        self,
+        *,
+        oldest_snapshot_seq: int | None = None,
+    ) -> list[CompactionStats]:
+        """Run leveled compactions if any level exceeds its configured threshold."""
+        if oldest_snapshot_seq is not None:
+            validate_seq(oldest_snapshot_seq, "oldest_snapshot_seq")
+        with self._lock:
+            self._ensure_open()
+            return self._maybe_compact_locked(oldest_snapshot_seq=oldest_snapshot_seq)
+
+    def compact(
+        self,
+        start_key: bytes | None = None,
+        end_key: bytes | None = None,
+        *,
+        inclusive_end: bool = True,
+        flush: bool = True,
+        oldest_snapshot_seq: int | None = None,
+    ) -> list[CompactionStats]:
+        """Compact all files intersecting ``[start_key, end_key]`` down to bottommost level."""
+        if not isinstance(flush, bool):
+            raise TypeError(f"flush must be a bool, got {type(flush).__name__}")
+        if oldest_snapshot_seq is not None:
+            validate_seq(oldest_snapshot_seq, "oldest_snapshot_seq")
+        with self._lock:
+            self._ensure_open()
+            assert self._compactor is not None
+            if flush:
+                self._freeze_active_locked()
+                self._flush_immutables_locked()
+            results = self._compactor.compact_range(
+                start_key,
+                end_key,
+                inclusive_end=inclusive_end,
+                oldest_snapshot_seq=oldest_snapshot_seq,
+                readers_by_id=self._readers_by_id,
+                allocate_file_id=self._allocate_file_id_locked,
+                unlink_deleted=False,
+                on_step=self._apply_compaction_result_locked,
+            )
+            stats = [res.stats for res in results]
+            if stats:
+                self._last_compaction_stats = tuple(stats)
+            return stats
 
     def sync(self) -> None:
         """Flush and ``os.fsync`` the active WAL segment."""
@@ -1096,24 +1523,43 @@ class DBEngine:
                     effective_seq=effective_seq,
                 )
             )
-        return DBIterator(
-            sources,
-            read_seq=effective_seq,
-            start_key=start,
-            end_key=end,
-            inclusive_end=inclusive_end,
-            ensure_open=self._ensure_open,
-        )
+            it_ref: weakref.ref[DBIterator] | None = None
+            engine_ref = weakref.ref(self)
+
+            def _release() -> None:
+                engine = engine_ref()
+                if engine is None:
+                    return
+                with engine._lock:
+                    if it_ref is not None:
+                        target = it_ref()
+                        if target is not None:
+                            engine._active_iterators.discard(target)
+                    engine._reclaim_retired_readers_locked()
+
+            it = DBIterator(
+                sources,
+                read_seq=effective_seq,
+                start_key=start,
+                end_key=end,
+                inclusive_end=inclusive_end,
+                ensure_open=self._ensure_open,
+                on_close=_release,
+            )
+            it_ref = weakref.ref(it)
+            self._active_iterators.add(it)
+            weakref.finalize(it, _release)
+            return it
 
     def close(self) -> None:
-        """Sync and close the WAL and all open SSTable readers."""
+        """Sync and close the WAL, MANIFEST, and all open SSTable readers."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             first_exc: BaseException | None = None
 
-            for reader in self._all_readers():
+            for reader in [*self._all_readers(), *self._retired_readers]:
                 try:
                     reader.close()
                 except BaseException as exc:
@@ -1122,8 +1568,19 @@ class DBEngine:
 
             self._l0_tables.clear()
             self._sorted_levels.clear()
+            self._readers_by_id.clear()
+            self._retired_readers.clear()
             self._immutable_memtables.clear()
             self._active_memtable = SkipListMemTable()
+
+            if self._manifest is not None:
+                try:
+                    self._manifest.close()
+                except BaseException as exc:
+                    if first_exc is None:
+                        first_exc = exc
+                finally:
+                    self._manifest = None
 
             if self._wal is not None:
                 try:

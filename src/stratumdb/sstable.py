@@ -688,6 +688,11 @@ class SSTableWriter:
         return self._entry_count
 
     @property
+    def estimated_file_size(self) -> int:
+        """Approximate byte size of the SSTable if finalized now."""
+        return self._offset + self._data_block.estimated_size() + FOOTER_SIZE
+
+    @property
     def is_finalized(self) -> bool:
         """Return ``True`` after :meth:`finish` or :meth:`abort`."""
         return self._finalized
