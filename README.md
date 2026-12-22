@@ -6,7 +6,7 @@ Crash-safe embedded LSM-tree and MVCC snapshot storage engine in Python 3.11+.
 
 ```mermaid
 flowchart TD
-    Client["Client Writes & Snapshot Reads"] --> Engine["DBEngine (Implemented) & MVCC Tx (Planned)"]
+    Client["Client Writes & Snapshot Reads"] --> Engine["DBEngine & MVCC Tx (Implemented)"]
     Engine -->|Append mutation| WAL["CRC32 Write-Ahead Log (Implemented)"]
     Engine -->|Insert sorted MVCC key| ActiveMT["Active SkipListMemTable (Implemented)"]
     ActiveMT -->|Freeze on size threshold| ImmMT["Immutable SkipListMemTable (Implemented)"]
@@ -40,6 +40,10 @@ flowchart TD
   - `Manifest` and `VersionEdit` / `VersionSet` tracking live SSTable levels, sequence watermarks, monotonic file IDs, and round-robin compaction pointers in a CRC32-framed append log with torn-tail recovery and atomic `checkpoint()` log compaction
 - **Leveled Compaction Engine (`stratumdb.compactor`)**:
   - `Compactor` implementing L0-to-L1+ overlapping key-range selection, user-key-aligned output SSTable splitting, k-way merge compaction, trivial moves, Bloom-assisted safe tombstone dropping (respecting `oldest_snapshot_seq` watermarks), and `gc_orphaned_sstables()` startup cleanup of orphaned SSTable files left by mid-compaction crashes
+- **MVCC Snapshot Isolation & Conflict Detection (`stratumdb.tx`)**:
+  - `TransactionManager`, `Transaction`, and `Snapshot` (`db.begin_tx()`, `db.snapshot()`, `get()`, `scan()`, `put()`, `delete()`, `commit()`, `rollback()`) providing repeatable Snapshot Isolation with read-your-own-writes
+  - Optimistic first-committer-wins write-write conflict detection raising `TransactionConflictError` on overlapping committed keys without partial writes
+  - Automatic active-snapshot watermark tracking (`db.oldest_snapshot_seq`) integrated into `DBEngine` compaction and `auto_compact` to prevent premature tombstone or version GC while snapshots or transactions remain open
 
 ## Quickstart
 
