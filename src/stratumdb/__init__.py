@@ -32,6 +32,15 @@ from stratumdb.sstable import (
     SSTableReader,
     SSTableWriter,
 )
+from stratumdb.tx import (
+    Snapshot,
+    Transaction,
+    TransactionConflictError,
+    TransactionError,
+    TransactionManager,
+    TransactionState,
+    TransactionStateError,
+)
 from stratumdb.types import MAX_SEQ, InternalKey, MemTableEntry, OpType
 from stratumdb.wal import (
     FsyncMode,
@@ -66,6 +75,13 @@ __all__ = [
     "SSTableReader",
     "SSTableWriter",
     "SkipListMemTable",
+    "Snapshot",
+    "Transaction",
+    "TransactionConflictError",
+    "TransactionError",
+    "TransactionManager",
+    "TransactionState",
+    "TransactionStateError",
     "VersionEdit",
     "VersionSet",
     "WALCorruptionError",

@@ -42,6 +42,7 @@ from stratumdb.sstable import (
     SSTableReader,
     SSTableWriter,
 )
+from stratumdb.tx import Snapshot, Transaction, TransactionManager
 from stratumdb.types import (
     InternalKey,
     MemTableEntry,
@@ -540,6 +541,8 @@ class DBEngine:
 
         self._lock = threading.RLock()
         self._closed = False
+        self._snapshot_sources: weakref.WeakSet[TransactionManager] = weakref.WeakSet()
+        self._tx_manager = TransactionManager(self, lock=self._lock)
         self._active_memtable = SkipListMemTable()
         self._immutable_memtables: list[tuple[SkipListMemTable, int | None]] = []
         self._l0_tables: list[SSTableReader] = []
@@ -833,6 +836,57 @@ class DBEngine:
         assert self._wal is not None
         return self._wal.last_recovery
 
+    @property
+    def oldest_snapshot_seq(self) -> int | None:
+        """Smallest active snapshot/transaction ``read_seq`` watermark, if any."""
+        with self._lock:
+            return self._resolve_snapshot_watermark_locked(None)
+
+    @property
+    def active_snapshot_count(self) -> int:
+        """Number of active snapshots and transactions pinning a watermark."""
+        with self._lock:
+            return sum(src.active_snapshot_count for src in self._snapshot_sources)
+
+    @property
+    def active_tx_count(self) -> int:
+        """Number of currently active MVCC transactions."""
+        with self._lock:
+            return sum(src.active_tx_count for src in self._snapshot_sources)
+
+    def _register_snapshot_source(self, source: TransactionManager) -> None:
+        self._snapshot_sources.add(source)
+
+    def _resolve_snapshot_watermark_locked(
+        self, explicit_watermark: int | None
+    ) -> int | None:
+        candidates = [
+            w
+            for w in (src.oldest_snapshot_seq for src in self._snapshot_sources)
+            if w is not None
+        ]
+        if explicit_watermark is not None:
+            candidates.append(explicit_watermark)
+        return min(candidates) if candidates else None
+
+    def _record_committed_entries_locked(self, entries: Iterable[MemTableEntry]) -> None:
+        active_sources = [
+            src for src in self._snapshot_sources if src.active_tx_count > 0
+        ]
+        if not active_sources:
+            return
+        pairs = [(entry.user_key, entry.seq) for entry in entries]
+        for src in active_sources:
+            src.record_commits(pairs)
+
+    def snapshot(self) -> Snapshot:
+        """Capture an immutable MVCC :class:`Snapshot` pinned at current ``last_seq``."""
+        return self._tx_manager.snapshot()
+
+    def begin_tx(self, read_only: bool = False) -> Transaction:
+        """Start an MVCC Snapshot Isolation :class:`Transaction`."""
+        return self._tx_manager.begin_tx(read_only=read_only)
+
     def __enter__(self) -> DBEngine:
         self._ensure_open()
         return self
@@ -962,6 +1016,7 @@ class DBEngine:
             self._active_memtable.insert(entry)
             self._last_seq = seq
             self._next_seq = seq + 1
+            self._record_committed_entries_locked((entry,))
             self._maybe_handle_memtable_full()
             return seq
 
@@ -1001,6 +1056,7 @@ class DBEngine:
             last_seq = entries[-1].seq
             self._last_seq = last_seq
             self._next_seq = last_seq + 1
+            self._record_committed_entries_locked(entries)
             self._maybe_handle_memtable_full()
             return last_seq
 
@@ -1148,8 +1204,11 @@ class DBEngine:
         oldest_snapshot_seq: int | None = None,
     ) -> list[CompactionStats]:
         assert self._compactor is not None
+        effective_watermark = self._resolve_snapshot_watermark_locked(
+            oldest_snapshot_seq
+        )
         results = self._compactor.maybe_compact(
-            oldest_snapshot_seq=oldest_snapshot_seq,
+            oldest_snapshot_seq=effective_watermark,
             readers_by_id=self._readers_by_id,
             allocate_file_id=self._allocate_file_id_locked,
             unlink_deleted=False,
@@ -1263,11 +1322,14 @@ class DBEngine:
             if flush:
                 self._freeze_active_locked()
                 self._flush_immutables_locked()
+            effective_watermark = self._resolve_snapshot_watermark_locked(
+                oldest_snapshot_seq
+            )
             results = self._compactor.compact_range(
                 start_key,
                 end_key,
                 inclusive_end=inclusive_end,
-                oldest_snapshot_seq=oldest_snapshot_seq,
+                oldest_snapshot_seq=effective_watermark,
                 readers_by_id=self._readers_by_id,
                 allocate_file_id=self._allocate_file_id_locked,
                 unlink_deleted=False,
