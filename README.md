@@ -44,6 +44,10 @@ flowchart TD
   - `TransactionManager`, `Transaction`, and `Snapshot` (`db.begin_tx()`, `db.snapshot()`, `get()`, `scan()`, `put()`, `delete()`, `commit()`, `rollback()`) providing repeatable Snapshot Isolation with read-your-own-writes
   - Optimistic first-committer-wins write-write conflict detection raising `TransactionConflictError` on overlapping committed keys without partial writes
   - Automatic active-snapshot watermark tracking (`db.oldest_snapshot_seq`) integrated into `DBEngine` compaction and `auto_compact` to prevent premature tombstone or version GC while snapshots or transactions remain open
+- **CLI, Crash Fault-Injection & YCSB Benchmarks (`stratumdb.cli`, `stratumdb.benchmark`, `benchmarks/ycsb_bench.py`)**:
+  - Command-line interface (`python -m stratumdb.cli`) supporting `put`, `get`, `scan`, `inspect-sstable`, `compact`, and `bench` (with `--hex` and `--json` support)
+  - Crash fault-injection suite (`tests/test_crash_faults.py`) injecting truncated/corrupted WAL & MANIFEST frames, mid-flush/mid-compaction power-loss hooks, orphan SSTable cleanup, and multi-cycle crash recovery
+  - Reproducible YCSB benchmark suite (`benchmarks/ycsb_bench.py` / `stratumdb.benchmark`) measuring load/mixed throughput, Bloom-ON vs Bloom-OFF point-read `p50`/`p95`/`p99` latency, and session write amplification via `db.stats()` (`EngineStats`)
 
 ## Quickstart
 
@@ -70,6 +74,18 @@ with TemporaryDirectory() as tmpdir, DBEngine(tmpdir, memtable_size_bytes=4096) 
 
     db.compact()
     assert db.sstable_count(0) == 0
+```
+
+## CLI & Benchmarks
+
+```bash
+python -m stratumdb.cli put ./mydb user:1 alice --flush
+python -m stratumdb.cli get ./mydb user:1
+python -m stratumdb.cli scan ./mydb --start user:1
+python -m stratumdb.cli inspect-sstable ./mydb/sst/000001.sst --verify --entries
+python -m stratumdb.cli compact ./mydb
+python -m stratumdb.cli bench --keys 10000
+python benchmarks/ycsb_bench.py --keys 10000 --workload all
 ```
 
 ## Verification
