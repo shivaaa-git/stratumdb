@@ -69,6 +69,28 @@ _HeapItem = tuple[InternalKey, int, MemTableEntry, Iterator[MemTableEntry]]
 
 
 @dataclass(frozen=True, slots=True)
+class EngineStats:
+    """Cumulative session I/O, space, and write-amplification metrics."""
+
+    logical_bytes_written: int
+    wal_bytes_written: int
+    flush_bytes_written: int
+    compaction_bytes_written: int
+    manifest_bytes_written: int
+    total_physical_bytes_written: int
+    write_amplification: float
+    sstable_write_amplification: float
+    last_seq: int
+    active_memtable_bytes: int
+    active_memtable_count: int
+    immutable_memtable_count: int
+    total_sstables: int
+    total_sstable_bytes: int
+    level_counts: dict[int, int]
+    level_bytes: dict[int, int]
+
+
+@dataclass(frozen=True, slots=True)
 class _SortedLevel:
     """Immutable view of non-overlapping SSTables sorted by key range for L1+."""
 
@@ -555,6 +577,10 @@ class DBEngine:
         self._next_seq = 1
         self._last_gc_files: tuple[Path, ...] = ()
         self._last_compaction_stats: tuple[CompactionStats, ...] = ()
+        self._logical_bytes_written = 0
+        self._wal_bytes_written = 0
+        self._flush_bytes_written = 0
+        self._compaction_bytes_written = 0
         self._wal: WriteAheadLog | None = None
         self._manifest: Manifest | None = None
         self._compactor: Compactor | None = None
@@ -1003,6 +1029,54 @@ class DBEngine:
                 self._readers_by_id[file_id] = reader
             return reader
 
+    def stats(self) -> EngineStats:
+        """Return a snapshot of cumulative session I/O and LSM storage metrics."""
+        with self._lock:
+            self._ensure_open()
+            assert self._manifest is not None
+            manifest_bytes = self._manifest.bytes_written
+            total_physical = (
+                self._wal_bytes_written
+                + self._flush_bytes_written
+                + self._compaction_bytes_written
+                + manifest_bytes
+            )
+            logical = self._logical_bytes_written
+            waf = total_physical / logical if logical > 0 else 0.0
+            sst_waf = (
+                (self._flush_bytes_written + self._compaction_bytes_written) / logical
+                if logical > 0
+                else 0.0
+            )
+            level_counts: dict[int, int] = {}
+            level_byte_sizes: dict[int, int] = {}
+            if self._l0_tables:
+                level_counts[0] = len(self._l0_tables)
+                level_byte_sizes[0] = sum(r.file_size for r in self._l0_tables)
+            for lvl in sorted(self._sorted_levels):
+                tables = self._sorted_levels[lvl].tables
+                if tables:
+                    level_counts[lvl] = len(tables)
+                    level_byte_sizes[lvl] = sum(r.file_size for r in tables)
+            return EngineStats(
+                logical_bytes_written=logical,
+                wal_bytes_written=self._wal_bytes_written,
+                flush_bytes_written=self._flush_bytes_written,
+                compaction_bytes_written=self._compaction_bytes_written,
+                manifest_bytes_written=manifest_bytes,
+                total_physical_bytes_written=total_physical,
+                write_amplification=waf,
+                sstable_write_amplification=sst_waf,
+                last_seq=self._last_seq,
+                active_memtable_bytes=self._active_memtable.approx_size_bytes,
+                active_memtable_count=len(self._active_memtable),
+                immutable_memtable_count=len(self._immutable_memtables),
+                total_sstables=sum(level_counts.values()),
+                total_sstable_bytes=sum(level_byte_sizes.values()),
+                level_counts=level_counts,
+                level_bytes=level_byte_sizes,
+            )
+
     def _append_single_entry(self, op_type: OpType, key_bytes: bytes, val_bytes: bytes) -> int:
         with self._lock:
             self._ensure_open()
@@ -1012,7 +1086,9 @@ class DBEngine:
                 key=InternalKey(user_key=key_bytes, seq=seq, op_type=op_type),
                 value=val_bytes,
             )
-            self._wal.append(entry)
+            wal_written = self._wal.append(entry)
+            self._wal_bytes_written += wal_written
+            self._logical_bytes_written += len(key_bytes) + len(val_bytes)
             self._active_memtable.insert(entry)
             self._last_seq = seq
             self._next_seq = seq + 1
@@ -1050,7 +1126,11 @@ class DBEngine:
                 )
                 for idx, (op, key_bytes, val_bytes) in enumerate(ops)
             ]
-            self._wal.write_batch(entries)
+            wal_written = self._wal.write_batch(entries)
+            self._wal_bytes_written += wal_written
+            self._logical_bytes_written += sum(
+                len(entry.user_key) + len(entry.value) for entry in entries
+            )
             for entry in entries:
                 self._active_memtable.insert(entry)
             last_seq = entries[-1].seq
@@ -1170,6 +1250,8 @@ class DBEngine:
                 self._sorted_levels.pop(lvl, None)
 
         target_lvl = result.plan.target_level
+        if not result.plan.is_trivial_move:
+            self._compaction_bytes_written += result.stats.output_bytes
         if target_lvl == 0:
             for meta, reader in reversed(new_readers):
                 self._l0_tables.insert(0, reader)
@@ -1273,6 +1355,7 @@ class DBEngine:
             )
             self._l0_tables.insert(0, reader)
             self._readers_by_id[file_id] = reader
+            self._flush_bytes_written += file_meta.file_size
             self._immutable_memtables.pop()
             if seal_seg_id is not None:
                 self._wal.delete_segments_before(seal_seg_id)

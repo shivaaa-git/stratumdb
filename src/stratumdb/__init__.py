@@ -13,6 +13,7 @@ from stratumdb.engine import (
     DEFAULT_MEMTABLE_SIZE_BYTES,
     DBEngine,
     DBIterator,
+    EngineStats,
     WriteBatch,
 )
 from stratumdb.manifest import (
@@ -60,6 +61,7 @@ __all__ = [
     "DBEngine",
     "DBIterator",
     "DEFAULT_MEMTABLE_SIZE_BYTES",
+    "EngineStats",
     "FileMetaData",
     "FsyncMode",
     "InternalKey",

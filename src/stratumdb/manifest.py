@@ -671,6 +671,7 @@ class Manifest:
         self._version_set = VersionSet()
         self._edit_count = 0
         self._file_size = 0
+        self._bytes_written = 0
         self._last_recovery: ManifestRecoveryStats | None = None
 
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -720,6 +721,11 @@ class Manifest:
     def file_size(self) -> int:
         """Current byte length of the MANIFEST file."""
         return self._file_size
+
+    @property
+    def bytes_written(self) -> int:
+        """Total framed bytes written to MANIFEST during this open session."""
+        return self._bytes_written
 
     @property
     def is_closed(self) -> bool:
@@ -845,6 +851,7 @@ class Manifest:
 
         self._version_set = candidate
         self._file_size += len(frame)
+        self._bytes_written += len(frame)
         self._edit_count += 1
 
         if (
@@ -887,6 +894,7 @@ class Manifest:
             raise
 
         self._edit_count = 1
+        self._bytes_written += len(frame)
         self._open_append()
 
     def close(self) -> None:
